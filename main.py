@@ -2936,13 +2936,46 @@ _IMAGE_B64 = (
 )
 
 
+def _jpeg_dimensions(data: bytes) -> tuple[int, int]:
+    """Read (width, height) from the JPEG start-of-frame marker.
+
+    Walking the marker segments (instead of trusting the comment above the
+    embedded data) means a truncated or swapped payload fails loudly here
+    rather than producing an entry the gate would reject for its size.
+    """
+    if data[:2] != b"\xff\xd8":
+        raise ValueError("not a JPEG: missing SOI marker")
+    pos = 2
+    while pos + 4 <= len(data):
+        if data[pos] != 0xFF:
+            raise ValueError(f"corrupt JPEG: expected marker at {pos}")
+        marker = data[pos + 1]
+        if marker in (0xC0, 0xC1, 0xC2):  # SOF0/1/2 carry the frame size
+            height = int.from_bytes(data[pos + 5 : pos + 7], "big")
+            width = int.from_bytes(data[pos + 7 : pos + 9], "big")
+            return width, height
+        if marker == 0xDA:  # start of scan: no SOF seen, give up
+            break
+        segment_len = int.from_bytes(data[pos + 2 : pos + 4], "big")
+        if segment_len < 2:
+            raise ValueError(f"corrupt JPEG: bad segment length at {pos}")
+        pos += 2 + segment_len
+    raise ValueError("corrupt JPEG: no start-of-frame marker found")
+
+
 def main() -> None:
     data = base64.b64decode(_IMAGE_B64)
     assert data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9", "not a whole JPEG"
     assert len(data) <= 1_048_576, "over the 1 MiB gate"
+    width, height = _jpeg_dimensions(data)
+    assert (width, height) == (1024, 1024), f"expected 1024x1024, got {width}x{height}"
     out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "entry.png").write_bytes(data)
+    # Write via a sibling temp file and rename, so a reader never sees a
+    # half-written entry.png if the process is interrupted mid-write.
+    tmp_path = out_dir / ".entry.png.tmp"
+    tmp_path.write_bytes(data)
+    tmp_path.replace(out_dir / "entry.png")
 
 
 if __name__ == "__main__":
